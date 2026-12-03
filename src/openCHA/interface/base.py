@@ -21,6 +21,8 @@ from openCHA.llmjudge import (
     geval_chat,
     geval_arena,
     geval_csv,
+    gerar_respostas_csv,            # ← NOVO
+    julgar_respostas_arquivo,       # ← NOVO
 )
 
 logger = logging.getLogger(__name__)
@@ -163,7 +165,7 @@ body, .gradio-container {
 
 class Interface:
     """
-    Gradio UI com 8 abas:
+    Gradio UI com 10 abas:
       1) Chat normal
       2) Comparação Multi-LLM (Arena)
       3) Benchmark JSON
@@ -171,11 +173,13 @@ class Interface:
       5) BioBERTScore — CSV         (inglês)
       6) BERTScore — Manual
       7) G-EVAL (LLM Juiz)
-      8) PubMedBERTScore — CSV      (inglês)
+      8) Gerar respostas            (salva JSON)          ← NOVO
+      9) Juiz online                (lê JSON/CSV salvo)   ← NOVO
+     10) PubMedBERTScore — CSV      (inglês)
 
     O juiz do G-EVAL (ChatGPT / DeepSeek / Gemini) pode ser escolhido no
     Chat, na Arena e na aba G-EVAL. A rubrica (PDF/DOCX) é enviada uma vez,
-    no topo da página, e vale para os três.
+    no topo da página, e vale para todos.
     """
 
     def __init__(self):
@@ -210,7 +214,7 @@ class Interface:
             gr.HTML("""
             <div class="app-header">
                 <h1>🔷 HealthChat · openCHA</h1>
-                <p>Chat · Arena Multi-LLM · Benchmark JSON · BERTScore · BioBERTScore · PubMedBERTScore · G-EVAL</p>
+                <p>Chat · Arena Multi-LLM · Benchmark JSON · BERTScore · BioBERTScore · PubMedBERTScore · G-EVAL · Juiz online</p>
             </div>
             """)
 
@@ -222,8 +226,9 @@ class Interface:
                     gemini_key   = gr.Textbox(label="Gemini",   type="password", placeholder="AIza...")
                     deepseek_key = gr.Textbox(label="DeepSeek", type="password", placeholder="...")
 
-            # ── Documento de rubrica (G-EVAL) ─────────────────────────────────  ← NOVO
-            # Enviado uma vez; usado pelo G-EVAL do Chat, da Arena e da aba G-EVAL.
+            # ── Documento de rubrica (G-EVAL) ─────────────────────────────────
+            # Enviado uma vez; usado pelo G-EVAL do Chat, da Arena, da aba G-EVAL
+            # e da aba Juiz online.
             # type="filepath" entrega o CAMINHO do arquivo (string), que o
             # rubrica_loader.py sabe ler (PDF ou DOCX).
             with gr.Accordion("📄 Rubrica de avaliação (G-EVAL)", open=True):
@@ -316,14 +321,13 @@ class Interface:
                             chat_hist[-1] = (msg, f"❌ Erro: {str(e)}")
                             yield "", chat_hist
 
-                    # ← NOVO: parâmetro `rubrica` (caminho do PDF/DOCX) no final
                     def run_geval_chat(chat_hist, gabarito, criteria,
                                        openai, gemini, deepseek, judge, rubrica):
                         return geval_chat(
                             chat_hist=chat_hist, gabarito=gabarito, criteria=criteria,
                             openai_key=openai, gemini_key=gemini,
                             deepseek_key=deepseek, judge=judge,
-                            rubrica_docx=rubrica)                      # ← NOVO
+                            rubrica_docx=rubrica)
 
                     msg_chat.submit(fn=respond_chat_wrapper,
                         inputs=[msg_chat, openai_key, serp_key, gemini_key, deepseek_key,
@@ -343,7 +347,7 @@ class Interface:
                     btn_geval_chat.click(fn=run_geval_chat,
                         inputs=[state_chat_history, chat_gabarito, chat_geval_criteria,
                                 openai_key, gemini_key, deepseek_key, chat_judge,
-                                rubrica_docx],                          # ← NOVO
+                                rubrica_docx],
                         outputs=[chat_geval_result, chat_geval_status])
 
                 # ── ABA 2: ARENA ──────────────────────────────────────────────
@@ -387,7 +391,6 @@ class Interface:
                         label="G-EVAL — Comparação entre modelos",
                         visible=False)
 
-                    # ← NOVO: parâmetro `rubrica` (caminho do PDF/DOCX) no final
                     def respond_arena(msg, gabarito, criteria, openai, serp, gemini,
                                       deepseek, use_hist, tasks, models, judge, rubrica):
                         # IMPORTANTE: generator (usa yield). Use yield + return.
@@ -416,7 +419,7 @@ class Interface:
                             pergunta=msg, gabarito=gabarito, criteria=criteria,
                             openai_key=openai, models=models, responses=responses,
                             judge=judge, gemini_key=gemini, deepseek_key=deepseek,
-                            rubrica_docx=rubrica)                      # ← NOVO
+                            rubrica_docx=rubrica)
 
                         yield (
                             "✅ Pronto.",
@@ -431,7 +434,7 @@ class Interface:
                         inputs=[msg_arena, arena_gabarito, arena_geval_criteria,
                                 openai_key, serp_key, gemini_key, deepseek_key,
                                 use_history, tasks_selector, compare_models, arena_judge,
-                                rubrica_docx],                          # ← NOVO
+                                rubrica_docx],
                         outputs=[arena_status, card_chatgpt, card_gemini, card_deepseek,
                                  arena_geval_table, arena_geval_table])
 
@@ -796,7 +799,6 @@ class Interface:
                         row_count=5, col_count=(8,"fixed"), wrap=True,
                         label="Resultados G-EVAL")
 
-                    # ← NOVO: parâmetro `rubrica` (caminho do PDF/DOCX) no final
                     def run_geval_benchmark(
                         file_path, selected_models, n_samples, use_random,
                         judge, selected_criteria,
@@ -814,7 +816,7 @@ class Interface:
                             respond_fn=respond,
                             extract_fn=extract_model_response_from_report,
                             lang=lang,
-                            rubrica_docx=rubrica,                      # ← NOVO
+                            rubrica_docx=rubrica,
                         )
 
                     btn_run_geval.click(
@@ -824,11 +826,94 @@ class Interface:
                             geval_judge, geval_criteria,
                             openai_key, serp_key, gemini_key, deepseek_key,
                             use_history, tasks_selector, geval_lang,
-                            rubrica_docx,                               # ← NOVO
+                            rubrica_docx,
                         ],
                         outputs=[geval_status, geval_table])
 
-                # ── ABA 7: BENCHMARK CSV + PUBMEDBERTSCORE (INGLÊS) ──────────
+                # ── ABA 7 (NOVA): GERAR RESPOSTAS (salva JSON) ────────────────
+                with gr.Tab("📝 Gerar respostas"):
+                    gr.Markdown(
+                        "Envie o CSV de questões, escolha os modelos e gere as respostas. "
+                        "Elas são salvas em um **JSON** que pode ser usado na aba "
+                        "**⚖️ Juiz online**.")
+                    with gr.Row():
+                        gen_csv = gr.File(label="CSV de questões",
+                                          file_types=[".csv"], type="filepath", scale=2)
+                        gen_models = gr.CheckboxGroup(
+                            label="Modelos que vão responder",
+                            choices=["chatgpt", "gemini", "deepseek"],
+                            value=["chatgpt", "gemini", "deepseek"], scale=1)
+                    with gr.Row():
+                        gen_n = gr.Slider(minimum=1, maximum=500, value=10, step=1,
+                                          label="Quantidade de questões", scale=2)
+                        gen_random = gr.Checkbox(label="🎲 Seleção aleatória", value=False)
+                        gen_lang = gr.Dropdown(label="Idioma dos dados",
+                                               choices=["pt", "en"], value="pt")
+                    btn_gen = gr.Button("📝 Gerar e salvar respostas", variant="primary")
+                    gen_status = gr.Markdown()
+                    gen_file = gr.File(label="JSON gerado (download)", interactive=False)
+                    gen_table = gr.Dataframe(
+                        headers=["id", "pergunta", "modelo", "resposta"],
+                        datatype=["number", "str", "str", "str"],
+                        row_count=5, col_count=(4, "fixed"), wrap=True)
+
+                # ── ABA 8 (NOVA): JUIZ ONLINE (lê o JSON/CSV de respostas) ────
+                with gr.Tab("⚖️ Juiz online"):
+                    gr.Markdown(
+                        "Envie o **JSON gerado** (ou um CSV com `pergunta`, `modelo`, "
+                        "`resposta`) e escolha **um ou mais modelos como juízes**. "
+                        "Usa a rubrica enviada no topo da página.")
+                    with gr.Row():
+                        judge_file = gr.File(label="JSON/CSV de respostas",
+                                             file_types=[".json", ".csv"],
+                                             type="filepath", scale=2)
+                        judge_models = gr.CheckboxGroup(
+                            label="⚖️ Juízes",
+                            choices=JUDGE_CHOICES, value=["chatgpt"], scale=1)
+                    with gr.Row():
+                        judge_criteria = gr.CheckboxGroup(
+                            label="Critérios", choices=GEVAL_CRITERIA,
+                            value=GEVAL_CRITERIA, scale=3)
+                        judge_max = gr.Number(label="Máx. respostas (0 = todas)",
+                                              value=0, precision=0, scale=1)
+                    btn_judge = gr.Button("⚖️ Julgar respostas", variant="primary")
+                    judge_status = gr.Markdown()
+                    judge_table = gr.Dataframe(
+                        headers=["pergunta", "modelo", "juiz"] + GEVAL_CRITERIA + ["media"],
+                        datatype=["str", "str", "str"] + ["number"] * 6,
+                        row_count=5, col_count=(9, "fixed"), wrap=True,
+                        label="Notas dos juízes")
+
+                    def run_gerar(file_path, models, n, rnd, lang,
+                                  openai, serp, gemini, deepseek, use_hist, tasks):
+                        status, rows, path = gerar_respostas_csv(
+                            file_path, models, n, rnd, openai, serp, gemini, deepseek,
+                            use_hist, tasks, respond_fn=respond,
+                            extract_fn=extract_model_response_from_report, lang=lang)
+                        # devolve o mesmo arquivo para a aba do juiz já preenchido
+                        return status, rows, path, path
+
+                    def run_julgar(file_path, judges, criteria, max_items,
+                                   openai, gemini, deepseek, rubrica):
+                        return julgar_respostas_arquivo(
+                            file_path, judges, criteria, openai, gemini, deepseek,
+                            rubrica_docx=rubrica,
+                            max_items=int(max_items) if max_items else None)
+
+                    btn_gen.click(
+                        fn=run_gerar,
+                        inputs=[gen_csv, gen_models, gen_n, gen_random, gen_lang,
+                                openai_key, serp_key, gemini_key, deepseek_key,
+                                use_history, tasks_selector],
+                        outputs=[gen_status, gen_table, gen_file, judge_file])
+
+                    btn_judge.click(
+                        fn=run_julgar,
+                        inputs=[judge_file, judge_models, judge_criteria, judge_max,
+                                openai_key, gemini_key, deepseek_key, rubrica_docx],
+                        outputs=[judge_status, judge_table])
+
+                # ── ABA 9: BENCHMARK CSV + PUBMEDBERTSCORE (INGLÊS) ──────────
                 with gr.Tab("🧬 PubMedBERTScore — CSV"):
                     gr.Markdown(
                         "Mesmo fluxo do BERTScore, mas em **inglês** e usando o **PubMedBERT** "

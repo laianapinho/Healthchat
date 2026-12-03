@@ -15,7 +15,14 @@ VERSÃO CARDIOLOGIA / PÚBLICO LEIGO
 Usa Chain-of-Thought (CoT): o juiz escreve a análise ANTES da nota.
 A nota é sempre um número inteiro de 1 a 5 (sem logprobs).
 
-PERSISTÊNCIA (JSON): results_llmjudge_chat.json / _arena.json / _csv.json
+FLUXO EM DUAS ETAPAS (NOVO)
+    (A) gerar_respostas_csv()      -> passa as questões pelos modelos e salva
+                                      as respostas em respostas_geradas_*.json
+    (B) julgar_respostas_arquivo() -> lê o JSON/CSV de respostas e roda um ou
+                                      mais juízes sobre elas
+
+PERSISTÊNCIA (JSON): results_llmjudge_chat.json / _arena.json / _csv.json /
+                     _online.json
 """
 from __future__ import annotations
 
@@ -570,3 +577,155 @@ def geval_csv(
     if data["mode"] == "pubmedqa":
         summary += "\n\n" + decision_metrics(records, selected_models)
     return f"{summary}\n\n✅ Resultados salvos em `{saved_path}`.", table_rows
+
+
+# =============================================================================
+# 5) FLUXO EM DUAS ETAPAS: (A) GERAR RESPOSTAS  →  (B) JULGAR RESPOSTAS SALVAS
+# =============================================================================
+
+def gerar_respostas_csv(
+    file_path: str,
+    selected_models: List[str],
+    n_samples: int,
+    use_random: bool,
+    openai_key: str,
+    serp_key: str,
+    gemini_key: str,
+    deepseek_key: str,
+    use_hist: bool,
+    tasks: List[str],
+    respond_fn,
+    extract_fn,
+    lang: str = "pt",
+):
+    """Passa as questões do CSV pelos modelos e salva as respostas em JSON.
+    Retorna (status, linhas_da_tabela, caminho_do_json)."""
+    if file_path is None:
+        return "❌ Nenhum arquivo enviado.", [], None
+    if not selected_models:
+        return "❌ Selecione pelo menos 1 modelo.", [], None
+
+    try:
+        df = pd.read_csv(file_path)
+        data = prepare_pt_items(df, int(n_samples), use_random, lang=lang)
+    except Exception as e:
+        return f"❌ Erro ao preparar CSV: {e}", [], None
+
+    n = len(data["prompts"])
+    if n == 0:
+        return "❌ Nenhuma linha válida.", [], None
+
+    records, rows = [], []
+    for i, prompt in enumerate(data["prompts"]):
+        try:
+            _, hist = respond_fn(
+                prompt, openai_key, serp_key, gemini_key, deepseek_key,
+                [], use_hist, tasks, True, selected_models)
+            report = ""
+            if hist and hist[-1] and len(hist[-1]) == 2:
+                report = hist[-1][1] or ""
+        except Exception as e:
+            logger.error(f"Erro na questão {i}: {e}", exc_info=True)
+            report = ""
+
+        for model in selected_models:
+            resp = extract_fn(report, model.upper()) or ""
+            if data["mode"] == "pubmedqa":
+                resp = extract_explanation(resp)
+            rec = {
+                "id": i,
+                "timestamp": datetime.now().isoformat(),
+                "pergunta": data["questions"][i],
+                "modelo": model,
+                "resposta": resp,
+            }
+            records.append(rec)
+            rows.append([i, data["questions"][i][:80], model, resp[:150]])
+
+    out_path = f"respostas_geradas_{datetime.now():%Y%m%d_%H%M%S}.json"
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False)
+
+    return (f"✅ {len(records)} respostas ({n} questões × {len(selected_models)} modelos) "
+            f"salvas em `{out_path}`"), rows, out_path
+
+
+def _carregar_respostas(file_path: str) -> List[Dict[str, Any]]:
+    """Lê JSON (gerado acima) ou CSV com colunas pergunta, modelo, resposta."""
+    if file_path.lower().endswith(".json"):
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = pd.read_csv(file_path).to_dict("records")
+    faltando = [c for c in ("pergunta", "modelo", "resposta")
+                if not data or c not in data[0]]
+    if faltando:
+        raise ValueError(f"Colunas/campos ausentes: {faltando}")
+    return data
+
+
+def julgar_respostas_arquivo(
+    file_path: str,
+    judges: List[str],
+    criteria: List[str],
+    openai_key: str,
+    gemini_key: str,
+    deepseek_key: str,
+    rubrica_docx: Optional[str] = None,
+    max_items: Optional[int] = None,
+):
+    """Roda cada juiz escolhido sobre as respostas já salvas."""
+    if file_path is None:
+        return "❌ Nenhum arquivo enviado.", []
+    if not judges:
+        return "❌ Selecione pelo menos 1 juiz.", []
+    if not criteria:
+        return "❌ Selecione pelo menos 1 critério.", []
+
+    erro = validar_rubrica(rubrica_docx)
+    if erro:
+        return erro, []
+
+    try:
+        itens = _carregar_respostas(file_path)
+    except Exception as e:
+        return f"❌ Erro ao ler arquivo: {e}", []
+    if max_items:
+        itens = itens[: int(max_items)]
+
+    # valida todas as chaves antes de gastar chamadas
+    keys = {}
+    for j in judges:
+        try:
+            keys[j] = pick_key(j, openai_key, gemini_key, deepseek_key)
+        except ValueError as e:
+            return f"❌ {e}", []
+
+    all_records, table_rows, summaries = [], [], []
+    for j in judges:
+        evaluator = LLMJudgeEvaluator(
+            api_key=keys[j], judge=j, criteria=criteria, rubrica_docx=rubrica_docx)
+        j_records = []
+        for it in itens:
+            rec = evaluator.evaluate(
+                pergunta=str(it["pergunta"]),
+                resposta=str(it["resposta"]) if pd.notna(it["resposta"]) else "",
+                modelo=str(it["modelo"]))
+            rec["id"] = it.get("id")
+            j_records.append(rec)
+            table_rows.append(
+                [str(it["pergunta"])[:60], it["modelo"], j]
+                + [rec.get(c, 0) for c in CRITERIA]
+                + [rec.get("media", 0)])
+        all_records.extend(j_records)
+        modelos = sorted({str(it["modelo"]) for it in itens})
+        n_q = len({str(it["pergunta"]) for it in itens})
+        summaries.append(LLMJudgeEvaluator.summarize(j_records, modelos, n_q))
+
+    saved = LLMJudgeEvaluator.save(all_records, file_path="results_llmjudge_online.json")
+    aviso = ""
+    modelos_avaliados = {str(it["modelo"]) for it in itens}
+    if modelos_avaliados & set(judges):
+        aviso = ("\n\n⚠️ Um mesmo modelo foi juiz e avaliado ao mesmo tempo "
+                 "(viés de autopreferência). Considere isso na análise.")
+    return "\n\n".join(summaries) + f"\n\n✅ Salvo em `{saved}`{aviso}", table_rows
